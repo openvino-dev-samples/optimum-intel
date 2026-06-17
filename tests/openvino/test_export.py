@@ -111,6 +111,9 @@ class ExportModelTest(unittest.TestCase):
     if is_transformers_version(">=", "4.55.0") and is_transformers_version("<", "4.58.0"):
         SUPPORTED_ARCHITECTURES.update({"afmoe": OVModelForCausalLM})
 
+    if is_transformers_version(">=", "4.56.0"):
+        SUPPORTED_ARCHITECTURES.update({"seed_oss": OVModelForCausalLM})
+
     if is_transformers_version("==", "4.57.6"):
         SUPPORTED_ARCHITECTURES.update({"qwen3_asr": OVModelForSpeechSeq2Seq})
 

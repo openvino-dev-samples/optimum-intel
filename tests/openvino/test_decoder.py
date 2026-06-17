@@ -153,6 +153,9 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
     if is_transformers_version(">=", "4.55.0"):
         SUPPORTED_ARCHITECTURES += ("gpt_oss", "gpt_oss_mxfp4", "afmoe")
 
+    if is_transformers_version(">=", "4.56.0"):
+        SUPPORTED_ARCHITECTURES += ("seed_oss",)
+
     if is_transformers_version(">=", "4.57.0"):
         SUPPORTED_ARCHITECTURES += ("hunyuan_v1_dense",)
 
@@ -261,6 +264,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         "smollm3": 2,
         "gpt_oss": 2,
         "gpt_oss_mxfp4": 2,
+        "seed_oss": 2,
         "zamba2": 1,
         "bitnet": 6,
         "hunyuan_v1_dense": 2,

@@ -792,6 +792,23 @@ class Cohere2OpenVINOConfig(LlamaOpenVINOConfig):
     MIN_TRANSFORMERS_VERSION = "4.48.0"
 
 
+@register_in_tasks_manager(
+    "seed_oss",
+    *[
+        "feature-extraction",
+        "feature-extraction-with-past",
+        "text-generation",
+        "text-generation-with-past",
+        "text-classification",
+    ],
+    library_name="transformers",
+)
+class SeedOssOpenVINOConfig(LlamaOpenVINOConfig):
+    # Seed-OSS is architecturally a Llama clone (RMSNorm, GQA, SwiGLU MLP, RoPE) and was
+    # added to transformers in 4.56.0; it reuses everything from LlamaOpenVINOConfig.
+    MIN_TRANSFORMERS_VERSION = "4.56.0"
+
+
 @register_in_tasks_manager("qwen", *["text-generation", "text-generation-with-past"])
 class QwenOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
     MAX_TRANSFORMERS_VERSION = "4.55.4"

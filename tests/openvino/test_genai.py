@@ -179,6 +179,8 @@ class LLMPipelineTestCase(unittest.TestCase):
         ALL_SUPPORTED_ARCHITECTURES += ("exaone4",)
     if is_transformers_version(">=", "4.55.1"):
         ALL_SUPPORTED_ARCHITECTURES += ("gpt_oss",)
+    if is_transformers_version(">=", "4.56.0"):
+        ALL_SUPPORTED_ARCHITECTURES += ("seed_oss",)
 
     # max versions
     if is_transformers_version("<", "4.54.0"):

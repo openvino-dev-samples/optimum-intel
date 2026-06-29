@@ -111,8 +111,13 @@ class ExportModelTest(unittest.TestCase):
     if is_transformers_version(">=", "4.55.0") and is_transformers_version("<", "4.58.0"):
         SUPPORTED_ARCHITECTURES.update({"afmoe": OVModelForCausalLM})
 
-    if is_transformers_version("==", "4.57.6"):
+    if is_transformers_version("==", "4.57.6") or is_transformers_version(">=", "5.0"):
         SUPPORTED_ARCHITECTURES.update({"qwen3_asr": OVModelForSpeechSeq2Seq})
+
+    if is_transformers_version(">=", "5.0"):
+        from optimum.intel import OVModelForQwen3ASRForcedAligner
+
+        SUPPORTED_ARCHITECTURES.update({"qwen3_asr_forced_aligner": OVModelForQwen3ASRForcedAligner})
 
     if is_transformers_version(">=", "5.5.0"):
         SUPPORTED_ARCHITECTURES.update({"gemma4": OVModelForVisualCausalLM})
@@ -175,9 +180,19 @@ class ExportModelTest(unittest.TestCase):
                 model_name, **loading_kwargs
             )
         elif model_type == "qwen3_asr":
-            from qwen_asr.core.transformers_backend.modeling_qwen3_asr import Qwen3ASRForConditionalGeneration
+            if is_transformers_version(">=", "5.0"):
+                from transformers import Qwen3ASRForConditionalGeneration
+
+                # HuggingFace-native fixture (the "qwen3_asr" fixture targets the old qwen_asr package).
+                model_name = MODEL_NAMES["qwen3_asr_hf"]
+            else:
+                from qwen_asr.core.transformers_backend.modeling_qwen3_asr import Qwen3ASRForConditionalGeneration
 
             model = Qwen3ASRForConditionalGeneration.from_pretrained(model_name, **loading_kwargs)
+        elif model_type == "qwen3_asr_forced_aligner":
+            from transformers import Qwen3ASRForTokenClassification
+
+            model = Qwen3ASRForTokenClassification.from_pretrained(model_name, **loading_kwargs)
         elif model_type == "kokoro":
             model = TasksManager.get_model_from_task(
                 task=task,

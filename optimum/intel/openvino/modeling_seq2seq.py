@@ -27,6 +27,7 @@ from transformers import (
     AutoConfig,
     AutoModelForSeq2SeqLM,
     AutoModelForSpeechSeq2Seq,
+    AutoModelForTokenClassification,
     GenerationConfig,
     Pix2StructForConditionalGeneration,
     PretrainedConfig,
@@ -34,7 +35,7 @@ from transformers import (
 )
 from transformers.file_utils import add_start_docstrings, add_start_docstrings_to_model_forward
 from transformers.generation import GenerationMixin
-from transformers.modeling_outputs import BaseModelOutput, Seq2SeqLMOutput
+from transformers.modeling_outputs import BaseModelOutput, Seq2SeqLMOutput, TokenClassifierOutput
 from transformers.utils import http_user_agent
 
 from ...exporters.openvino import main_export
@@ -66,7 +67,6 @@ else:
 
     transformers_auto_class = AutoModelForVision2Seq
 
-from torch import nn
 from torch.nn import functional as F
 
 
@@ -874,27 +874,71 @@ class OVEncoder(OVModelPart):
         super().__init__(model, parent_model, ov_config, model_name)
         self.main_input_name = self.parent_model.main_input_name or "input_ids"
 
+    @staticmethod
+    def _post_cnn_length(length, n_conv=3):
+        """Length after ``n_conv`` (k=3, s=2, p=1) convolutions; zero-length stays zero."""
+        for _ in range(n_conv):
+            length = ((length - 1) // 2 + 1) if length > 0 else 0
+        return length
+
     # Adapted from https://github.com/QwenLM/Qwen3-ASR/blob/c17a131fe028b2e428b6e80a33d30bb4fa57b8df/qwen_asr/core/transformers_backend/modeling_qwen3_asr.py#L669
-    def chunked_forward(self, input_features, n_window):
+    def chunked_forward(self, input_features, feature_mask, n_window, n_window_infer):
+        """Run the exported audio encoder over one utterance, one attention window at a time.
+
+        The encoder graph attends across all chunks of a single window (``n_window_infer`` mel
+        frames, i.e. ``n_window_infer / chunk_len`` chunks). Long audio is split into consecutive
+        windows here. Each window is padded to the full ``n_window_infer`` length so the (statically
+        traced) graph always sees the same number of chunks; afterwards the post-CNN frames are
+        selected per chunk by their valid (non-padding) length, mirroring the original model's
+        ``valid_mask`` selection exactly.
+
+        Args:
+            input_features: ``(num_mel_bins, feature_lens)`` mel features for one utterance.
+            feature_mask: ``(feature_lens,)`` 1/0 mask marking valid mel frames.
+        """
+        chunk_len = n_window * 2
+        num_chunks_per_window = n_window_infer // chunk_len
+        # Per-chunk post-CNN frame count (== positional-embedding length / max_position_embeddings).
+        post_cnn_per_chunk = self._post_cnn_length(chunk_len)
         feature_lens = input_features.shape[-1]
-        chunk_num = torch.ceil(torch.tensor([feature_lens]) / (n_window * 2)).long()
 
-        chunk_lengths = torch.tensor(
-            [n_window * 2] * chunk_num.sum(),
-            dtype=torch.long,
-        )
+        if input_features.dim() == 2:
+            input_features = input_features.unsqueeze(0)
+        # Per-chunk count of valid mel frames across the whole utterance.
+        num_chunks_total = (feature_lens + chunk_len - 1) // chunk_len
+        padded_total = num_chunks_total * chunk_len
+        mask = feature_mask
+        if mask is None:
+            mask = torch.ones(feature_lens, dtype=torch.long)
+        mask = mask.reshape(-1)[:feature_lens].to(torch.long)
+        if padded_total != feature_lens:
+            mask = F.pad(mask, (0, padded_total - feature_lens))
+        chunk_valid_lens = mask.view(num_chunks_total, chunk_len).sum(dim=-1)
 
-        tail_chunk_index = F.pad(chunk_num, (1, 0), value=-1).cumsum(0)[1:]
-        chunk_lengths[tail_chunk_index] = feature_lens % (n_window * 2)
-        chunk_lengths[chunk_lengths == 0] = n_window * 2
+        audio_features = []
+        chunk_offset = 0
+        for start in range(0, feature_lens, n_window_infer):
+            window = input_features[:, :, start : start + n_window_infer]
+            valid_len = window.shape[-1]
+            # Always pad each window to the full n_window_infer length so the chunk count is constant.
+            if valid_len != n_window_infer:
+                window = F.pad(window, (0, n_window_infer - valid_len))
+            last_hidden_state = torch.from_numpy(self.request({"input_features": window})["last_hidden_state"]).to(
+                self.device
+            )
+            # (num_chunks_per_window, post_cnn_per_chunk, hidden)
+            last_hidden_state = last_hidden_state.view(num_chunks_per_window, post_cnn_per_chunk, -1)
+            # Select valid post-CNN frames per chunk and drop chunks beyond the real audio.
+            for c in range(num_chunks_per_window):
+                global_chunk = chunk_offset + c
+                if global_chunk >= num_chunks_total:
+                    break
+                keep = int(self._post_cnn_length(int(chunk_valid_lens[global_chunk].item())))
+                if keep > 0:
+                    audio_features.append(last_hidden_state[c, :keep])
+            chunk_offset += num_chunks_per_window
 
-        chunk_list = input_features.T.split(chunk_lengths.tolist(), dim=0)
-        padded_feature = nn.utils.rnn.pad_sequence(chunk_list, batch_first=True).transpose(1, 2)
-        inputs = {}
-        inputs["input_features"] = padded_feature
-        last_hidden_state = torch.from_numpy(self.request(inputs)["last_hidden_state"]).to(self.device)
-
-        return last_hidden_state.view(1, -1, last_hidden_state.shape[-1])
+        return torch.cat(audio_features, dim=0).view(1, -1, audio_features[0].shape[-1])
 
     @add_start_docstrings_to_model_forward(ENCODER_INPUTS_DOCSTRING)
     def forward(
@@ -914,10 +958,27 @@ class OVEncoder(OVModelPart):
 
         # Qwen3-ASR requires input_features chunking before passing to encoder for processing of long audios.
         if getattr(self.config, "model_type", None) == "qwen3_asr":
+            # n_window / n_window_infer live at the top level for the old `qwen_asr` config, but only
+            # inside audio_config for the HuggingFace-native Qwen3ASRConfig.
+            def _audio_attr(name):
+                value = getattr(self.config, name, None)
+                if value is None:
+                    audio_config = getattr(self.config, "audio_config", None)
+                    if isinstance(audio_config, dict):
+                        value = audio_config.get(name)
+                    elif audio_config is not None:
+                        value = getattr(audio_config, name, None)
+                return value
+
+            n_window = _audio_attr("n_window")
+            n_window_infer = _audio_attr("n_window_infer") or (n_window * 2)
             input_features = inputs["input_features"]
+            # attention_mask here is the feature mask (1 per valid mel frame); used to trim padding.
+            feature_masks = attention_mask
             audio_features = []
             for idx, input_feature in enumerate(input_features):
-                audio_feature = self.chunked_forward(input_feature, self.config.n_window)
+                feature_mask = feature_masks[idx] if feature_masks is not None else None
+                audio_feature = self.chunked_forward(input_feature, feature_mask, n_window, n_window_infer)
                 audio_features.append(audio_feature)
             audio_features = torch.cat(audio_features, dim=0)
             return BaseModelOutput(last_hidden_state=audio_features)
@@ -1304,6 +1365,26 @@ class OVModelForSpeechSeq2Seq(OVModelForSeq2SeqLM):
     main_input_name = "input_features"
     export_feature = "automatic-speech-recognition"
 
+    def generate(self, *args, **kwargs):
+        """Generate wrapper that accepts the same inputs as the original transformers model.
+
+        The HuggingFace Qwen3-ASR model is called as ``model.generate(input_ids=..., input_features=...,
+        input_features_mask=..., attention_mask=...)`` (e.g. straight from
+        ``processor.apply_transcription_request(...)``). The OpenVINO seq2seq runtime instead expects
+        ``decoder_input_ids`` for the text prompt and uses the encoder ``attention_mask`` for the audio
+        feature mask, so remap the inputs here to keep usage aligned with the original model.
+        """
+        if getattr(self.config, "model_type", None) == "qwen3_asr":
+            # Text prompt: input_ids -> decoder_input_ids (unless decoder_input_ids already given).
+            if "decoder_input_ids" not in kwargs and "input_ids" in kwargs:
+                kwargs["decoder_input_ids"] = kwargs.pop("input_ids")
+            # Audio feature mask: input_features_mask is the encoder attention_mask. The text
+            # attention_mask is not used by the OpenVINO pipeline, so input_features_mask wins.
+            input_features_mask = kwargs.pop("input_features_mask", None)
+            if input_features_mask is not None:
+                kwargs["attention_mask"] = input_features_mask
+        return super().generate(*args, **kwargs)
+
     def _prepare_decoder_input_ids_for_generation(
         self, batch_size, model_input_name, model_kwargs, decoder_start_token_id, device=None
     ):
@@ -1393,6 +1474,8 @@ class OVModelForSpeechSeq2Seq(OVModelForSeq2SeqLM):
                 encoder_outputs = self.encoder(input_ids=input_features, attention_mask=attention_mask)
 
             if encoder_outputs is not None:
+                # HuggingFace-native config exposes audio_token_id at the top level; the old
+                # `qwen_asr` package nests it under thinker_config.
                 audio_token_id = getattr(self.config, "audio_token_id", None)
                 if audio_token_id is None:
                     audio_token_id = getattr(getattr(self.config, "thinker_config", None), "audio_token_id", None)
@@ -1472,9 +1555,91 @@ class OVModelForSpeechSeq2Seq(OVModelForSeq2SeqLM):
         elif getattr(config, "model_type", None) == "qwen3_asr":
             # Ensure is_encoder_decoder is set for proper model loading
             config.is_encoder_decoder = True
-            return super()._from_pretrained(model_id, config, **kwargs)
+            if getattr(config, "decoder_start_token_id", None) is None:
+                config.decoder_start_token_id = 0
+            ov_model = super()._from_pretrained(model_id, config, **kwargs)
+            # encoder-decoder generation requires decoder_start_token_id on the generation config too
+            if (
+                getattr(ov_model, "generation_config", None) is not None
+                and ov_model.generation_config.decoder_start_token_id is None
+            ):
+                ov_model.generation_config.decoder_start_token_id = config.decoder_start_token_id
+            return ov_model
         else:
             return super()._from_pretrained(model_id, config, **kwargs)
+
+
+class OVModelForQwen3ASRForcedAligner(OVModelForSpeechSeq2Seq):
+    """OpenVINO inference for the Qwen3-ASR forced aligner (``Qwen3ASRForTokenClassification``).
+
+    Produces word-level timestamps for a known transcript. The model is exported as two OpenVINO
+    sub-models: an audio encoder (audio tower + multi-modal projector, chunked at runtime for long
+    audio) and a single-pass token classifier (text language model + classification head). Unlike
+    the ASR model this is not autoregressive: a single forward pass returns per-token logits.
+
+    Usage mirrors the original transformers model:
+
+    ```python
+    from transformers import AutoProcessor
+    from optimum.intel import OVModelForQwen3ASRForcedAligner
+
+    processor = AutoProcessor.from_pretrained("Qwen/Qwen3-ForcedAligner-0.6B-hf")
+    model = OVModelForQwen3ASRForcedAligner.from_pretrained("Qwen/Qwen3-ForcedAligner-0.6B-hf", export=True)
+
+    inputs, word_lists = processor.prepare_forced_aligner_inputs(audio=audio, transcript=text, language="English")
+    outputs = model(**inputs)
+    timestamps = processor.decode_forced_alignment(
+        logits=outputs.logits,
+        input_ids=inputs["input_ids"],
+        word_lists=word_lists,
+        timestamp_token_id=model.config.timestamp_token_id,
+    )
+    ```
+    """
+
+    auto_model_class = AutoModelForTokenClassification
+    export_feature = "token-classification"
+    main_input_name = "input_features"
+
+    def forward(
+        self,
+        input_ids: Optional[torch.LongTensor] = None,
+        input_features: Optional[torch.FloatTensor] = None,
+        input_features_mask: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.LongTensor] = None,
+        encoder_outputs: Optional[Tuple[Tuple[torch.Tensor]]] = None,
+        **kwargs,
+    ) -> TokenClassifierOutput:
+        # 1. Encode audio (chunked over attention windows for long audio).
+        if encoder_outputs is None:
+            encoder_outputs = self.encoder(input_features=input_features, attention_mask=input_features_mask)
+
+        encoder_hidden_states = (
+            encoder_outputs.last_hidden_state if hasattr(encoder_outputs, "last_hidden_state") else encoder_outputs[0]
+        )
+
+        # 2. Single-pass token classification over the text prompt with merged audio features.
+        decoder_outputs = self.decoder(
+            input_ids=input_ids,
+            encoder_hidden_states=encoder_hidden_states,
+            attention_mask=attention_mask,
+        )
+
+        return TokenClassifierOutput(logits=decoder_outputs.logits)
+
+    @classmethod
+    def _from_pretrained(cls, model_id: Union[str, Path], config: "PretrainedConfig", **kwargs):
+        config.is_encoder_decoder = True
+        return super(OVModelForSpeechSeq2Seq, cls)._from_pretrained(model_id, config, **kwargs)
+
+    @classmethod
+    def _export(cls, model_id: str, config: "PretrainedConfig", **kwargs):
+        # The forced aligner is a single-pass classifier: never use a KV cache (and therefore the
+        # "token-classification-with-past" task, which the OpenVINO exporter does not support).
+        kwargs["use_cache"] = False
+        kwargs.setdefault("task", "token-classification")
+        kwargs["stateful"] = False
+        return super()._export(model_id, config, **kwargs)
 
 
 class _OVModelForWhisper(OVModelForSpeechSeq2Seq, WhisperForConditionalGeneration):

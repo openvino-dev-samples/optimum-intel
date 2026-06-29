@@ -300,6 +300,8 @@ MODEL_NAMES = {
     "qwen3_5": "optimum-intel-internal-testing/tiny-random-qwen3.5",
     "qwen3_5_moe": "optimum-intel-internal-testing/tiny-random-qwen3.5-moe",
     "qwen3_asr": "optimum-intel-internal-testing/tiny-random-qwen3-asr",
+    "qwen3_asr_hf": "optimum-intel-internal-testing/tiny-random-qwen3-asr-hf",
+    "qwen3_asr_forced_aligner": "optimum-intel-internal-testing/tiny-random-qwen3-forced-aligner-hf",
     "rembert": "optimum-intel-internal-testing/tiny-random-rembert",
     "resnet": "optimum-intel-internal-testing/tiny-random-resnet",
     "roberta": "optimum-intel-internal-testing/tiny-random-roberta",
@@ -374,6 +376,7 @@ EAGLE3_VLM_MODELS = {
 
 _ARCHITECTURES_TO_EXPECTED_INT8 = {
     "afmoe": {"model": 16},
+    "qwen3_asr_hf": {"encoder": 36, "decoder": 30, "decoder_with_past": 30},
     "bert": {"model": 68 if is_transformers_version("<", "5") else 70},
     "roberta": {"model": 68},
     "albert": {"model": 84},
@@ -564,6 +567,10 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
         "encoder": 36,
         "decoder": 30,
         "decoder_with_past": 30,
+    },
+    "qwen3_asr_forced_aligner": {
+        "encoder": 36,
+        "decoder": 30,
     },
 }
 

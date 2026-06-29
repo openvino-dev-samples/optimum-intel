@@ -451,7 +451,8 @@ class Qwen3ASRTest(unittest.TestCase):
     Compares OpenVINO model output to original PyTorch transformers model output.
     """
 
-    SUPPORTED_ARCHITECTURES = ("qwen3_asr",)
+    # HuggingFace-native fixture (transformers>=5.0); the old qwen_asr-package fixture is "qwen3_asr".
+    SUPPORTED_ARCHITECTURES = ("qwen3_asr_hf",)
 
     def _generate_audio_data(self):
         np.random.seed(SEED)
@@ -463,17 +464,17 @@ class Qwen3ASRTest(unittest.TestCase):
 
     @parameterized.expand(SUPPORTED_ARCHITECTURES)
     @pytest.mark.skipif(
-        is_transformers_version("!=", "4.57.6"),
-        reason="requires transformers==4.57.6.",
+        is_transformers_version("<", "5.0"),
+        reason="HuggingFace-native Qwen3-ASR requires transformers>=5.0.",
     )
     def test_compare_to_transformers(self, model_arch):
-        from qwen_asr.core.transformers_backend.modeling_qwen3_asr import Qwen3ASRForConditionalGeneration
+        from transformers import Qwen3ASRForConditionalGeneration
 
         model_id = MODEL_NAMES[model_arch]
         set_seed(SEED)
 
         # Load processor
-        processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+        processor = AutoProcessor.from_pretrained(model_id)
 
         # Prepare audio input
         audio_data, sample_rate = self._generate_audio_data()
@@ -493,7 +494,7 @@ class Qwen3ASRTest(unittest.TestCase):
         )
 
         # Load and infer with PyTorch model
-        transformers_model = Qwen3ASRForConditionalGeneration.from_pretrained(model_id, trust_remote_code=True)
+        transformers_model = Qwen3ASRForConditionalGeneration.from_pretrained(model_id, dtype=torch.float32)
         transformers_model.eval()
 
         gen_kwargs = {
@@ -504,7 +505,7 @@ class Qwen3ASRTest(unittest.TestCase):
             pt_generated_ids = transformers_model.generate(
                 input_ids=inputs["input_ids"],
                 input_features=inputs["input_features"],
-                feature_attention_mask=inputs["feature_attention_mask"],
+                input_features_mask=inputs["input_features_mask"],
                 attention_mask=inputs["attention_mask"],
                 **gen_kwargs,
             )
@@ -513,13 +514,15 @@ class Qwen3ASRTest(unittest.TestCase):
 
         # Load and infer with OpenVINO model
         ov_model = OVModelForSpeechSeq2Seq.from_pretrained(
-            model_id, export=True, trust_remote_code=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+            model_id, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
         )
 
+        # Usage is aligned with the original transformers model: pass the processor inputs directly.
         ov_generated_ids = ov_model.generate(
+            input_ids=inputs["input_ids"],
             input_features=inputs["input_features"],
-            attention_mask=inputs.get("feature_attention_mask"),
-            decoder_input_ids=inputs["input_ids"],
+            input_features_mask=inputs["input_features_mask"],
+            attention_mask=inputs["attention_mask"],
             **gen_kwargs,
         )
         if hasattr(ov_generated_ids, "sequences"):
@@ -536,6 +539,77 @@ class Qwen3ASRTest(unittest.TestCase):
         pt_text = processor.batch_decode(pt_generated_ids[:, prompt_len:], skip_special_tokens=True)[0]
         ov_text = processor.batch_decode(ov_generated_ids[:, prompt_len:], skip_special_tokens=True)[0]
         self.assertEqual(pt_text, ov_text)
+
+        del transformers_model
+        del ov_model
+        gc.collect()
+
+
+class Qwen3ASRForcedAlignerTest(unittest.TestCase):
+    """
+    Test the Qwen3-ASR forced aligner (Qwen3ASRForTokenClassification) model type.
+    Compares OpenVINO per-token logits to the original PyTorch transformers model.
+    """
+
+    SUPPORTED_ARCHITECTURES = ("qwen3_asr_forced_aligner",)
+
+    def _generate_audio_data(self):
+        np.random.seed(SEED)
+        sample_rate = 16000
+        duration = 5
+        t = np.linspace(0, 1.0, sample_rate * duration, endpoint=False)
+        audio_data = (0.5 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+        return audio_data, sample_rate
+
+    @parameterized.expand(SUPPORTED_ARCHITECTURES)
+    @pytest.mark.skipif(
+        is_transformers_version("<", "5.0"),
+        reason="HuggingFace-native Qwen3-ASR forced aligner requires transformers>=5.0.",
+    )
+    def test_compare_to_transformers(self, model_arch):
+        from transformers import Qwen3ASRForTokenClassification
+
+        from optimum.intel import OVModelForQwen3ASRForcedAligner
+
+        model_id = MODEL_NAMES[model_arch]
+        set_seed(SEED)
+
+        processor = AutoProcessor.from_pretrained(model_id)
+        audio_data, sample_rate = self._generate_audio_data()
+        transcript = "this is a test"
+        aligner_inputs, word_lists = processor.prepare_forced_aligner_inputs(
+            audio=audio_data, transcript=transcript, language="English"
+        )
+
+        transformers_model = Qwen3ASRForTokenClassification.from_pretrained(model_id, dtype=torch.float32)
+        transformers_model.eval()
+        with torch.no_grad():
+            pt_logits = transformers_model(**aligner_inputs).logits
+
+        ov_model = OVModelForQwen3ASRForcedAligner.from_pretrained(
+            model_id, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+        )
+        ov_logits = ov_model(**aligner_inputs).logits
+
+        self.assertEqual(pt_logits.shape, ov_logits.shape)
+        # Per-token predicted labels should match.
+        self.assertTrue(torch.equal(pt_logits.argmax(-1), ov_logits.argmax(-1)))
+
+        # Decoded word timestamps should match.
+        timestamp_token_id = transformers_model.config.timestamp_token_id
+        pt_ts = processor.decode_forced_alignment(
+            logits=pt_logits,
+            input_ids=aligner_inputs["input_ids"],
+            word_lists=word_lists,
+            timestamp_token_id=timestamp_token_id,
+        )
+        ov_ts = processor.decode_forced_alignment(
+            logits=ov_logits,
+            input_ids=aligner_inputs["input_ids"],
+            word_lists=word_lists,
+            timestamp_token_id=timestamp_token_id,
+        )
+        self.assertEqual(pt_ts, ov_ts)
 
         del transformers_model
         del ov_model

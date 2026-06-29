@@ -20,6 +20,7 @@ import torch
 from optimum.intel.utils.import_utils import is_diffusers_version
 from optimum.utils import (
     DEFAULT_DUMMY_SHAPES,
+    DummyAudioInputGenerator,
     DummyInputGenerator,
     DummyPastKeyValuesGenerator,
     DummySeq2SeqDecoderTextInputGenerator,
@@ -1211,6 +1212,25 @@ class DummyQwen3VLVisionEmbedInputGenerator(DummyQwen2VLVisionEmbedInputGenerato
                 value=0,
                 dtype=DTYPE_MAPPER.pt(int_dtype),
             )
+
+
+class Qwen3ASRDummyAudioInputGenerator(DummyAudioInputGenerator):
+    """Audio dummy generator for Qwen3-ASR.
+
+    The exported audio encoder processes one attention window at a time (long audio is split into
+    windows of ``n_window_infer`` mel frames at runtime by ``OVEncoder.chunked_forward``). Each
+    window is made of ``n_window_infer / (n_window * 2)`` chunks; the dummy ``input_features`` must
+    span exactly one window so the traced graph matches the runtime per-window inputs.
+    """
+
+    def __init__(self, task, normalized_config, **kwargs):
+        super().__init__(task, normalized_config, **kwargs)
+        n_window = getattr(normalized_config, "n_window", None)
+        n_window_infer = getattr(normalized_config, "n_window_infer", None)
+        if n_window_infer is not None:
+            self.nb_max_frames = int(n_window_infer)
+        elif n_window is not None:
+            self.nb_max_frames = int(n_window) * 2
 
 
 class Qwen3ASRDummySeq2SeqPastKeyValuesGenerator(DummySeq2SeqPastKeyValuesGenerator):

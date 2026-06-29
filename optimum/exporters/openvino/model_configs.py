@@ -79,6 +79,7 @@ from optimum.exporters.openvino.input_generators import (
     OVMiniCPM3DummyPastKeyValuesGenerator,
     PooledProjectionsDummyInputGenerator,
     Qwen3_5DummyPastKeyValuesGenerator,
+    Qwen3ASRDummyAudioInputGenerator,
     Qwen3ASRDummySeq2SeqPastKeyValuesGenerator,
     Qwen3NextDummyPastKeyValuesGenerator,
     QwenDummyPastKeyValuesGenerator,
@@ -159,6 +160,7 @@ from optimum.exporters.openvino.model_patcher import (
     Qwen3_5ModelPatcher,
     Qwen3_5MoeModelPatcher,
     Qwen3_5VisionEmbMergerPatcher,
+    Qwen3ASRForcedAlignerModelPatcher,
     Qwen3ASRModelPatcher,
     Qwen3MoeModelPatcher,
     Qwen3NextModelPatcher,
@@ -185,7 +187,6 @@ from optimum.utils.input_generators import (
     ASTDummyAudioInputGenerator,
     BartDummyTextInputGenerator,
     BloomDummyPastKeyValuesGenerator,
-    DummyAudioInputGenerator,
     DummyDecoderTextInputGenerator,
     DummyInputGenerator,
     DummyPastKeyValuesGenerator,
@@ -314,7 +315,12 @@ def init_model_configs():
             "AutoModelForVision2Seq",
         )
 
-    # Qwen3-ASR is loaded via trust_remote_code; register custom classes for task lookup.
+    # Qwen3-ASR task lookup.
+    # The old (third-party `qwen_asr` package, transformers==4.57.6) checkpoints are loaded via
+    # trust_remote_code and only register an `AutoModel`, so the task->class mapping must be set
+    # explicitly. The HuggingFace-native models (transformers>=5.x) register through the standard
+    # auto-mappings (MODEL_FOR_SPEECH_SEQ_2_SEQ / MODEL_FOR_TOKEN_CLASSIFICATION), so no override
+    # is required for them.
     if is_transformers_version("==", "4.57.6"):
         TasksManager._CUSTOM_CLASSES[("pt", "qwen3_asr", "automatic-speech-recognition")] = (
             "transformers",
@@ -3462,7 +3468,7 @@ class Qwen3ASROpenVINOConfig(AudioToTextOpenVINOConfig):
     """OpenVINO export config for Qwen3-ASR model."""
 
     DUMMY_INPUT_GENERATOR_CLASSES = (
-        DummyAudioInputGenerator,
+        Qwen3ASRDummyAudioInputGenerator,
         DummySeq2SeqDecoderTextInputGenerator,
         Qwen3ASRDummySeq2SeqPastKeyValuesGenerator,
     )
@@ -3474,10 +3480,15 @@ class Qwen3ASROpenVINOConfig(AudioToTextOpenVINOConfig):
         # Use num_key_value_heads for KV cache shape generation (GQA)
         decoder_num_attention_heads="num_key_value_heads",
         feature_size="num_mel_bins",
+        # n_window / n_window_infer drive the per-window audio frame count for the dummy generator
+        n_window="n_window",
+        n_window_infer="n_window_infer",
         allow_new=True,
     )
+    # Supports both the old third-party `qwen_asr` package (transformers==4.57.6) and the
+    # HuggingFace-native models (transformers>=5.x). The patcher and config branch on the
+    # transformers version / config layout at runtime.
     MIN_TRANSFORMERS_VERSION = "4.57.6"
-    MAX_TRANSFORMERS_VERSION = "4.57.6"
     _MODEL_PATCHER = Qwen3ASRModelPatcher
 
     def __init__(
@@ -3489,7 +3500,9 @@ class Qwen3ASROpenVINOConfig(AudioToTextOpenVINOConfig):
         preprocessors: Optional[List[Any]] = None,
         **kwargs,
     ):
-        # Flatten nested config for NormalizedSeq2SeqConfig
+        # Flatten nested config for NormalizedSeq2SeqConfig.
+        # Old `qwen_asr` package wraps the sub-configs under `thinker_config`; the HuggingFace-native
+        # `Qwen3ASRConfig` exposes `audio_config`/`text_config` directly. `getattr(.., config)` handles both.
         thinker = getattr(config, "thinker_config", config)
         audio_config = getattr(thinker, "audio_config", None)
         text_config = getattr(thinker, "text_config", None)
@@ -3500,6 +3513,7 @@ class Qwen3ASROpenVINOConfig(AudioToTextOpenVINOConfig):
             # Use output_dim (post-projection) as d_model since that's the actual encoder output size
             config.d_model = getattr(audio_config, "output_dim", audio_config.d_model)
             config.n_window = getattr(audio_config, "n_window", None)
+            config.n_window_infer = getattr(audio_config, "n_window_infer", None)
 
         if text_config is not None:
             config.num_hidden_layers = text_config.num_hidden_layers
@@ -3536,6 +3550,69 @@ class Qwen3ASROpenVINOConfig(AudioToTextOpenVINOConfig):
         for i in range(self._normalized_config.decoder_num_layers):
             inputs_or_outputs[f"{name}.{i}.decoder.key"] = {0: "batch_size", 2: decoder_sequence_name}
             inputs_or_outputs[f"{name}.{i}.decoder.value"] = {0: "batch_size", 2: decoder_sequence_name}
+
+
+@register_in_tasks_manager(
+    "qwen3_asr",
+    *["token-classification"],
+    library_name="transformers",
+)
+class Qwen3ASRForcedAlignerOpenVINOConfig(Qwen3ASROpenVINOConfig):
+    """OpenVINO export config for the Qwen3-ASR forced aligner (Qwen3ASRForTokenClassification).
+
+    Like the ASR model it is split into an audio encoder and a text part, but the text part is a
+    single-pass token classifier (no KV cache): it emits per-token logits over ``num_labels``.
+    """
+
+    # No past-key-values generator: the classifier runs a single forward pass.
+    DUMMY_INPUT_GENERATOR_CLASSES = (
+        Qwen3ASRDummyAudioInputGenerator,
+        DummySeq2SeqDecoderTextInputGenerator,
+    )
+    _MODEL_PATCHER = Qwen3ASRForcedAlignerModelPatcher
+
+    def __init__(
+        self,
+        config: "PretrainedConfig",
+        task: str = "token-classification",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        preprocessors: Optional[List[Any]] = None,
+        use_past: bool = False,
+        use_past_in_inputs: bool = False,
+        behavior: ConfigBehavior = ConfigBehavior.MONOLITH,
+        **kwargs,
+    ):
+        super().__init__(
+            config=config,
+            task=task,
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            preprocessors=preprocessors,
+            behavior=behavior,
+            **kwargs,
+        )
+        self.num_labels = getattr(config, "num_labels", None) or len(getattr(config, "id2label", {})) or None
+
+    def with_behavior(self, behavior, use_past: bool = False, use_past_in_inputs: bool = False):
+        # The classifier never uses a KV cache.
+        return super().with_behavior(behavior, use_past=False, use_past_in_inputs=False)
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior is ConfigBehavior.ENCODER:
+            return {"input_features": {0: "batch_size", 1: "feature_size", 2: "encoder_sequence_length"}}
+        # Decoder == single-pass token classifier.
+        return {
+            "encoder_outputs": {0: "batch_size", 1: "encoder_sequence_length"},
+            "decoder_input_ids": {0: "batch_size", 1: "decoder_sequence_length"},
+        }
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior is ConfigBehavior.ENCODER:
+            return {"last_hidden_state": {0: "batch_size", 1: "encoder_sequence_length"}}
+        return {"logits": {0: "batch_size", 1: "decoder_sequence_length"}}
 
 
 @register_in_tasks_manager(

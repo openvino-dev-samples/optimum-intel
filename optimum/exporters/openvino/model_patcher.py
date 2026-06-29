@@ -10132,30 +10132,57 @@ class Qwen3ASRModelPatcher(OVSeq2SeqModelPatcher):
         # Save original forward
         encoder._orig_forward = encoder.forward
 
+        # Projector location differs between layouts:
+        #  - old `qwen_asr` package: encoder owns proj1/act/proj2.
+        #  - HuggingFace-native: the projection lives in `Qwen3ASRModel.multi_modal_projector`, which
+        #    convert.py stashes onto the encoder as `_mm_projector` so it can run inside the encoder graph.
+        mm_projector = getattr(encoder, "_mm_projector", None)
+        has_internal_proj = hasattr(encoder, "proj1")
+
+        chunk_len = encoder.n_window * 2
+
         # Original code: https://github.com/QwenLM/Qwen3-ASR/blob/c17a131fe028b2e428b6e80a33d30bb4fa57b8df/qwen_asr/core/transformers_backend/modeling_qwen3_asr.py#L669
         def patched_audio_forward(input_features, feature_lens=None, aftercnn_lens=None, **kwargs):
             """
-            Simplified audio encoder forward for OV export.
-            Processes audio input without dynamic chunking.
+            Audio encoder forward for OV export.
 
-            input_features: (batch_size, num_mel_bins, seq_len) or (num_mel_bins, seq_len)
+            Processes a single attention window at a time. The window (``n_window_infer`` mel frames,
+            i.e. several ``chunk_len``-frame chunks) is split into chunks for the convolutional stack,
+            then all post-CNN frames of the window attend to each other (full attention within the
+            window). This mirrors the original windowed attention exactly; long audio is split into
+            windows at runtime by ``OVEncoder.chunked_forward``.
+
+            input_features: (batch_size, num_mel_bins, window_len) or (num_mel_bins, window_len)
             """
-            # Ensure input is batched: (batch, num_mel, seq_len)
+            # Ensure input is batched: (batch, num_mel, window_len)
             if input_features.dim() == 2:
                 input_features = input_features.unsqueeze(0)
 
-            # Apply convolutions: conv2d expects (batch, 1, num_mel, seq_len)
-            x = input_features.unsqueeze(1)  # (batch, 1, num_mel, seq_len)
-            x = F.gelu(encoder.conv2d1(x))
+            batch_size, num_mel_bins, window_len = input_features.shape
+            num_chunks = window_len // chunk_len
+
+            # Reshape the window into per-chunk inputs for the convolutional stack:
+            # (batch, num_mel, num_chunks, chunk_len) -> (batch * num_chunks, 1, num_mel, chunk_len)
+            chunked = (
+                input_features.view(batch_size, num_mel_bins, num_chunks, chunk_len)
+                .permute(0, 2, 1, 3)
+                .reshape(batch_size * num_chunks, 1, num_mel_bins, chunk_len)
+            )
+
+            x = F.gelu(encoder.conv2d1(chunked))
             x = F.gelu(encoder.conv2d2(x))
             x = F.gelu(encoder.conv2d3(x))
 
-            b, c, f, t = x.size()
-            x = encoder.conv_out(x.permute(0, 3, 1, 2).contiguous().view(b, t, c * f))
+            bc, c, f, t = x.size()
+            x = encoder.conv_out(x.permute(0, 3, 1, 2).contiguous().view(bc, t, c * f))
 
-            # Add positional embeddings
+            # Add positional embeddings (per chunk)
             pos_emb = encoder.positional_embedding.positional_embedding[:t, :].unsqueeze(0).to(x.dtype)
-            hidden_states = x + pos_emb  # (batch, t, hidden_dim)
+            x = x + pos_emb  # (batch * num_chunks, t, hidden_dim)
+
+            # Concatenate the chunks of each window back into one sequence so attention spans the
+            # whole window: (batch, num_chunks * t, hidden_dim)
+            hidden_states = x.view(batch_size, num_chunks * t, x.shape[-1])
 
             # Process through patched encoder layers with standard 3D batched attention
             for encoder_layer in encoder.layers:
@@ -10163,9 +10190,15 @@ class Qwen3ASRModelPatcher(OVSeq2SeqModelPatcher):
                 hidden_states = layer_outputs[0]
 
             hidden_states = encoder.ln_post(hidden_states)
-            hidden_states = encoder.proj1(hidden_states)
-            hidden_states = encoder.act(hidden_states)
-            hidden_states = encoder.proj2(hidden_states)
+
+            # Apply the multi-modal projection so the exported encoder already emits projected
+            # (output_dim) features, matching the runtime contract.
+            if has_internal_proj:
+                hidden_states = encoder.proj1(hidden_states)
+                hidden_states = encoder.act(hidden_states)
+                hidden_states = encoder.proj2(hidden_states)
+            elif mm_projector is not None:
+                hidden_states = mm_projector(hidden_states)
 
             return BaseModelOutput(last_hidden_state=hidden_states)
 
@@ -10178,10 +10211,28 @@ class Qwen3ASRModelPatcher(OVSeq2SeqModelPatcher):
         Returns a flat tuple of tensors (logits + KV cache) for TorchScript tracing compatibility.
         """
         model = self._model
-        thinker = model.thinker
 
-        # Force eager attention for text model
-        thinker.config.text_config._attn_implementation = "eager"
+        # Resolve components for both layouts:
+        #  - old `qwen_asr` package: model.thinker.{model, lm_head, get_input_embeddings, get_rope_index, rope_deltas}
+        #  - HuggingFace-native: model.model (Qwen3ASRModel) + model.lm_head; the inner Qwen3 language
+        #    model is model.model.language_model and uses standard 1D RoPE (no get_rope_index/rope_deltas).
+        is_hf_native = not hasattr(model, "thinker")
+        if is_hf_native:
+            inner = model.model  # Qwen3ASRModel
+            language_model = inner.language_model
+            lm_head = model.lm_head
+            audio_token_id = model.config.audio_token_id
+            get_input_embeddings = inner.get_input_embeddings
+            language_model.config._attn_implementation = "eager"
+        else:
+            thinker = model.thinker
+            inner = thinker.model
+            language_model = thinker.model
+            lm_head = thinker.lm_head
+            audio_token_id = thinker.config.audio_token_id
+            get_input_embeddings = thinker.get_input_embeddings
+            # Force eager attention for text model
+            thinker.config.text_config._attn_implementation = "eager"
 
         # Save original forward
         model._orig_forward = model.forward
@@ -10214,7 +10265,7 @@ class Qwen3ASRModelPatcher(OVSeq2SeqModelPatcher):
                 past_key_values = DynamicCache()
 
             input_ids = decoder_input_ids
-            inputs_embeds = thinker.get_input_embeddings()(input_ids)
+            inputs_embeds = get_input_embeddings()(input_ids)
 
             # Merge audio features from encoder into embeddings at audio placeholder positions
             if encoder_outputs is not None:
@@ -10227,7 +10278,7 @@ class Qwen3ASRModelPatcher(OVSeq2SeqModelPatcher):
                 audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
 
                 # Use cumsum-based indexing + torch.where for OV-friendly dynamic shapes
-                special_audio_mask = input_ids == thinker.config.audio_token_id  # [batch, seq]
+                special_audio_mask = input_ids == audio_token_id  # [batch, seq]
                 # cumsum gives 1-based index of audio tokens; subtract 1 for 0-based
                 audio_cumsum = special_audio_mask.long().cumsum(dim=-1) - 1  # [batch, seq]
                 # Clamp to valid range for gather (non-audio positions will be masked out anyway)
@@ -10247,7 +10298,17 @@ class Qwen3ASRModelPatcher(OVSeq2SeqModelPatcher):
 
             # Compute position_ids
             position_ids = None
-            if attention_mask is not None:
+            if is_hf_native:
+                # HuggingFace-native Qwen3ASR uses the inner Qwen3 language model with standard 1D
+                # RoPE (no get_rope_index / rope_deltas). Derive causal position_ids from the
+                # attention mask for prefill, and offset by cache_position during decode.
+                if attention_mask is not None:
+                    position_ids = attention_mask.long().cumsum(-1) - 1
+                    position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+                    if cache_position is not None:
+                        # During decode steps, keep only the trailing positions for the new tokens.
+                        position_ids = position_ids[:, -input_ids.shape[1] :]
+            elif attention_mask is not None:
                 if (
                     cache_position is None
                     or (cache_position is not None and cache_position[0] == 0)
@@ -10265,7 +10326,7 @@ class Qwen3ASRModelPatcher(OVSeq2SeqModelPatcher):
                     position_ids = position_ids.add(delta)
                     position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)
 
-            outputs = thinker.model(
+            outputs = language_model(
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 past_key_values=past_key_values,
@@ -10274,7 +10335,7 @@ class Qwen3ASRModelPatcher(OVSeq2SeqModelPatcher):
                 cache_position=cache_position,
             )
 
-            logits = thinker.lm_head(outputs[0])
+            logits = lm_head(outputs[0])
 
             past_kv = outputs.past_key_values
             # Convert DynamicCache to flat tuple of tensors for TorchScript tracing
@@ -10300,6 +10361,79 @@ class Qwen3ASRModelPatcher(OVSeq2SeqModelPatcher):
         if hasattr(self._model, "_orig_forward"):
             self._model.forward = self._model._orig_forward
             del self._model._orig_forward
+
+
+class Qwen3ASRForcedAlignerModelPatcher(Qwen3ASRModelPatcher):
+    """
+    Model patcher for the Qwen3-ASR forced aligner (Qwen3ASRForTokenClassification).
+
+    The audio encoder is identical to the ASR model, so the encoder patch is reused. The "decoder"
+    here is a single-pass token classifier: it merges the projected audio features into the text
+    embeddings and runs the language model followed by the token-classification head (no KV cache).
+    """
+
+    def __enter__(self):
+        # Skip Qwen3ASRModelPatcher.__enter__ (which dispatches to the ASR decoder patch); run the
+        # grandparent (OVSeq2SeqModelPatcher) setup, then dispatch to our own behaviors.
+        OVSeq2SeqModelPatcher.__enter__(self)
+
+        if self.real_config._behavior == "encoder":
+            self._patch_audio_encoder()
+        elif self.real_config._behavior == "decoder":
+            self._patch_classifier()
+
+    def _patch_classifier(self):
+        model = self._model  # Qwen3ASRForTokenClassification
+
+        inner = model.model  # Qwen3ASRModel
+        language_model = inner.language_model
+        audio_token_id = model.config.audio_token_id
+        language_model.config._attn_implementation = "eager"
+
+        model._orig_forward = model.forward
+
+        def patched_classifier_forward(encoder_outputs=None, decoder_input_ids=None, attention_mask=None, **kwargs):
+            """
+            Single-pass token-classification forward with seq2seq-style inputs.
+            encoder_outputs: projected audio features from the encoder (batch, enc_seq_len, hidden).
+            decoder_input_ids: text token ids (batch, seq_len). Returns (logits,).
+            """
+            input_ids = decoder_input_ids
+            inputs_embeds = inner.get_input_embeddings()(input_ids)
+
+            # Merge audio features at audio placeholder positions (OV-friendly cumsum + gather + where).
+            if encoder_outputs is not None:
+                encoder_hidden_states = (
+                    encoder_outputs[0] if isinstance(encoder_outputs, (tuple, list)) else encoder_outputs
+                )
+                audio_features = encoder_hidden_states.reshape(-1, encoder_hidden_states.shape[-1])
+                audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
+
+                special_audio_mask = input_ids == audio_token_id
+                audio_cumsum = (special_audio_mask.long().cumsum(dim=-1) - 1).clamp(min=0)
+                gather_indices = audio_cumsum.unsqueeze(-1).expand(-1, -1, inputs_embeds.shape[-1])
+                audio_features_expanded = audio_features.unsqueeze(0).expand(inputs_embeds.shape[0], -1, -1)
+                gathered_audio = torch.gather(audio_features_expanded, 1, gather_indices)
+                inputs_embeds = torch.where(special_audio_mask.unsqueeze(-1), gathered_audio, inputs_embeds)
+
+            # Standard 1D position_ids from the attention mask (no RoPE deltas; single forward pass).
+            position_ids = None
+            if attention_mask is not None:
+                position_ids = attention_mask.long().cumsum(-1) - 1
+                position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+
+            outputs = language_model(
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                use_cache=False,
+            )
+
+            sequence_output = model.dropout(outputs[0])
+            logits = model.score(sequence_output)
+            return (logits,)
+
+        model.forward = patched_classifier_forward
 
 
 class KokoroModelPatcher(ModelPatcher):

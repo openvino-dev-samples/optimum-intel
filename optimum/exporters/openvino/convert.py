@@ -642,10 +642,22 @@ def export_from_model(
     if model_type == "qwen3_asr" and not is_encoder_decoder:
         is_encoder_decoder = True
         model.config.is_encoder_decoder = True
-        if not hasattr(model, "get_encoder"):
-            model.get_encoder = lambda: model.thinker.audio_tower
+        if hasattr(model, "thinker"):
+            # Old third-party `qwen_asr` package layout: audio_tower / multi-modal projection live
+            # inside model.thinker.
+            if not hasattr(model, "get_encoder"):
+                model.get_encoder = lambda: model.thinker.audio_tower
+        else:
+            # HuggingFace-native layout: Qwen3ASRModel exposes audio_tower / multi_modal_projector.
+            # Expose the audio tower as the encoder and stash the projector on it so the encoder
+            # graph emits already-projected features (see Qwen3ASRModelPatcher._patch_audio_encoder).
+            # The base GenerationMixin already defines a get_encoder() that returns the full model,
+            # so override it unconditionally to return the audio tower.
+            audio_tower = model.model.audio_tower
+            audio_tower._mm_projector = model.model.multi_modal_projector
+            model.get_encoder = lambda: audio_tower
         # Set decoder_start_token_id so the saved config enables encoder-decoder generation
-        if model.config.decoder_start_token_id is None:
+        if getattr(model.config, "decoder_start_token_id", None) is None:
             model.config.decoder_start_token_id = 0
     stateful = stateful and (
         ensure_export_task_support_stateful(task) or ensure_model_type_support_stateful(model_type)
@@ -1030,6 +1042,26 @@ def _get_submodels_and_export_configs(
         return _get_speecht5_tss_model_for_export(
             model, task, library_name, int_dtype, float_dtype, preprocessors, model_kwargs
         )
+    elif (
+        not custom_architecture
+        and library_name == "transformers"
+        and model.config.model_type == "qwen3_asr"
+        and task == "token-classification"
+    ):
+        # The Qwen3-ASR forced aligner is structurally encoder-decoder (audio encoder + text
+        # classifier) but token-classification is not an encoder-decoder task, so the default
+        # logic would export it as a single monolith. Force the encoder/classifier split.
+        from optimum.exporters.utils import get_encoder_decoder_models_for_export
+
+        export_config_constructor = TasksManager.get_exporter_config_constructor(
+            model=model, exporter=exporter, task=task, library_name=library_name
+        )
+        export_config = export_config_constructor(
+            model.config, int_dtype=int_dtype, float_dtype=float_dtype, preprocessors=preprocessors
+        )
+        export_config.variant = _variant
+        models_for_export = get_encoder_decoder_models_for_export(model, export_config)
+        return export_config, models_for_export, [stateful] * len(models_for_export)
 
     export_config, models_for_export = _default_get_submodels_and_export_configs(
         model,

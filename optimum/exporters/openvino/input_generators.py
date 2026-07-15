@@ -1098,6 +1098,53 @@ class DummyQwen2VLLMInputGenerator(DummyTextInputGenerator):
         return generated_input
 
 
+class DummyHunYuanVLLMInputGenerator(DummyTextInputGenerator):
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        generated_input = super().generate(input_name, framework, int_dtype, float_dtype)
+        if input_name == "position_ids":
+            # HunYuanVL uses 4-axis xDRoPE multimodal position ids: (text, width, height, image_index)
+            return generated_input.unsqueeze(0).expand(4, -1, -1)
+        return generated_input
+
+
+class DummyHunYuanVLVisionEmbedInputGenerator(DummyVisionInputGenerator):
+    SUPPORTED_INPUT_NAMES = ("pixel_values", "grid_hw")
+
+    def __init__(
+        self,
+        task: str,
+        normalized_config: NormalizedVisionConfig,
+        batch_size: int = 1,
+        num_channels: int = DEFAULT_DUMMY_SHAPES["num_channels"],
+        width: int = 448,
+        height: int = 448,
+        **kwargs,
+    ):
+        self.batch_size = batch_size
+        self.height = height
+        self.width = width
+        self.num_channels = normalized_config.config.num_channels
+        self.patch_size = normalized_config.config.patch_size
+        # Flat per-patch pixel features: num_channels * patch_size * patch_size
+        self.embed_dim = self.num_channels * self.patch_size * self.patch_size
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        grid_h, grid_w = self.height // self.patch_size, self.width // self.patch_size
+
+        if input_name == "pixel_values":
+            return self.random_float_tensor([grid_h * grid_w, self.embed_dim], framework=framework, dtype=float_dtype)
+
+        if input_name == "grid_hw":
+            # Placeholder tensor whose spatial dims carry the (height, width) patch grid so that
+            # the interpolate / merger reshape ops stay dynamic (driven by `.shape`) during tracing.
+            return self.constant_tensor(
+                shape=[1, 1, grid_h, grid_w],
+                framework=framework,
+                value=0,
+                dtype=DTYPE_MAPPER.pt(float_dtype) if framework == "pt" else DTYPE_MAPPER.np(float_dtype),
+            )
+
+
 class DummyQwen3_5LMInputGenerator(DummyTextInputGenerator):
     def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
         generated_input = super().generate(input_name, framework, int_dtype, float_dtype)

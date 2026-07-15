@@ -45,6 +45,8 @@ from optimum.exporters.openvino.input_generators import (
     DummyFluxTransformerInputGenerator,
     DummyGemma4UnifiedVisionInputGenerator,
     DummyGemma4VisionInputGenerator,
+    DummyHunYuanVLLMInputGenerator,
+    DummyHunYuanVLVisionEmbedInputGenerator,
     DummyKokoroInputGenerator,
     DummyLLavaMultiModalProjectorInputGenerator,
     DummyMiniCPMVImageInputGenerator,
@@ -117,6 +119,8 @@ from optimum.exporters.openvino.model_patcher import (
     GptOssModelPatcher,
     GraniteMoeHybridModelPatcher,
     GraniteMoEModelPatcher,
+    HunYuanVLLanguageModelPatcher,
+    HunYuanVLVisionEmbeddingsPatcher,
     IBertModelPatcher,
     Idefics3ImageEmbeddingsModelPatcher,
     InputEmbeddingPatcher,
@@ -454,6 +458,25 @@ class Qwen3OmniMoeTalkerTextOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOCon
     DUMMY_PKV_GENERATOR_CLASS = GemmaDummyPastKeyValuesGenerator
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
     _MODEL_PATCHER = Qwen3OmniMoeTalkerLanguageModelPatcher
+
+
+@register_in_tasks_manager(
+    "hunyuan_vl_text",
+    *[
+        "text-generation",
+        "text-generation-with-past",
+    ],
+    library_name="transformers",
+)
+class HunYuanVLTextOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
+    # Internal dense text-decoder export config for the HunYuanVL language backbone.
+    # GemmaDummyPastKeyValuesGenerator respects the explicit `head_dim` (128, != hidden/heads),
+    # which is required for correct KV-cache shapes.
+    MIN_TRANSFORMERS_VERSION = "5.13"
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyHunYuanVLLMInputGenerator, GemmaDummyPastKeyValuesGenerator)
+    DUMMY_PKV_GENERATOR_CLASS = GemmaDummyPastKeyValuesGenerator
+    NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
+    _MODEL_PATCHER = OVDecoderModelPatcher
 
 
 @register_in_tasks_manager(
@@ -3442,6 +3465,141 @@ class Qwen3VLOpenVINOConfig(Qwen2VLOpenVINOConfig):
                 "qwen3_vl_text", self._orig_config.text_config, self.int_dtype, self.float_dtype
             ).outputs
         raise Exception("Unknown Qwen3VL behavior type.")
+
+
+@register_in_tasks_manager(
+    "hunyuan_vl",
+    *[
+        "image-text-to-text",
+        "feature-extraction",
+        "feature-extraction-with-past",
+    ],
+    library_name="transformers",
+)
+class HunYuanVLOpenVINOConfig(BaseVLMOpenVINOConfig):
+    # HunYuanVL exports as three OpenVINO graphs (standard VLM split):
+    #   * VISION_EMBEDDINGS: single vision graph (SigLIP tower + patch merger) -> image features
+    #   * TEXT_EMBEDDINGS: token embedding table
+    #   * LANGUAGE: stateful dense text decoder + tied lm_head
+    # The vision path is exported as ONE graph (no separate patch-embed / merger split) because a
+    # single image is a single attention block; variable-length loops and multimodal RoPE indices
+    # are handled on the runtime side.
+    SUPPORTED_BEHAVIORS = [model_type.value for model_type in VLMConfigBehavior]
+    NORMALIZED_CONFIG_CLASS = NormalizedVisionConfig
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyHunYuanVLVisionEmbedInputGenerator,)
+    MIN_TRANSFORMERS_VERSION = "5.13"
+
+    def __init__(
+        self,
+        config: "PretrainedConfig",
+        task: str = "feature-extraction",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        behavior: VLMConfigBehavior = VLMConfigBehavior.VISION_EMBEDDINGS,
+        preprocessors: Optional[List[Any]] = None,
+        **kwargs,
+    ):
+        super().__init__(
+            config=config,
+            task=task,
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            behavior=behavior,
+            preprocessors=preprocessors,
+        )
+        self._orig_config = config
+        if self._behavior == VLMConfigBehavior.VISION_EMBEDDINGS and hasattr(config, "vision_config"):
+            self._config = config.vision_config
+            self._normalized_config = self.NORMALIZED_CONFIG_CLASS(self._config)
+
+    def get_model_for_behavior(self, model, behavior: Union[str, VLMConfigBehavior]):
+        if isinstance(behavior, str) and not isinstance(behavior, VLMConfigBehavior):
+            behavior = VLMConfigBehavior(behavior)
+
+        if behavior == VLMConfigBehavior.LANGUAGE:
+            return model
+
+        if behavior == VLMConfigBehavior.VISION_EMBEDDINGS:
+            vision_embeddings = _get_model_attribute(model, "vision_tower")
+            vision_embeddings.config = model.config.vision_config
+            return vision_embeddings
+
+        if behavior == VLMConfigBehavior.TEXT_EMBEDDINGS:
+            text_embedding = _get_model_attribute(model, "language_model").embed_tokens
+            text_embedding.config = _get_model_attribute(model, "language_model").config
+            return text_embedding
+
+    def with_behavior(
+        self,
+        behavior: Union[str, VLMConfigBehavior],
+    ):
+        """
+        Creates a config for different behaviour.
+        Args:
+            behavior ([`ConfigBehavior`]):
+                The behavior to use for the new instance.
+        """
+        if isinstance(behavior, str) and not isinstance(behavior, VLMConfigBehavior):
+            behavior = VLMConfigBehavior(behavior)
+
+        if behavior == VLMConfigBehavior.TEXT_EMBEDDINGS:
+            return get_vlm_text_embeddings_config(
+                "hunyuan_vl_text",
+                self._orig_config.text_config,
+                self.int_dtype,
+                self.float_dtype,
+                min_transformers_version=self.MIN_TRANSFORMERS_VERSION,
+            )
+
+        if behavior == VLMConfigBehavior.LANGUAGE:
+            return get_vlm_text_generation_config(
+                "hunyuan_vl_text",
+                self._orig_config.text_config,
+                self.int_dtype,
+                self.float_dtype,
+                model_patcher=HunYuanVLLanguageModelPatcher,
+                dummy_input_generator=DummyHunYuanVLLMInputGenerator,
+                inputs_update={"position_ids": {1: "batch_size", 2: "sequence_length"}},
+                task=self.task,
+                min_transformers_version=self.MIN_TRANSFORMERS_VERSION,
+            )
+
+        if behavior == VLMConfigBehavior.VISION_EMBEDDINGS:
+            return self.__class__(
+                self._orig_config,
+                task=self.task,
+                int_dtype=self.int_dtype,
+                float_dtype=self.float_dtype,
+                behavior=behavior,
+                preprocessors=self._preprocessors,
+            )
+
+    def patch_model_for_export(self, model: Union["PreTrainedModel"], model_kwargs: Optional[Dict[str, Any]] = None):
+        model_kwargs = model_kwargs or {}
+        if self._behavior == VLMConfigBehavior.VISION_EMBEDDINGS:
+            return HunYuanVLVisionEmbeddingsPatcher(self, model, model_kwargs)
+        return super().patch_model_for_export(model, model_kwargs)
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior == VLMConfigBehavior.VISION_EMBEDDINGS:
+            return {
+                "pixel_values": {0: "patch_grid"},
+                "grid_hw": {2: "grid_height", 3: "grid_width"},
+            }
+        return {}
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior == VLMConfigBehavior.VISION_EMBEDDINGS:
+            return {"last_hidden_state": {0: "seq_len"}}
+        if self._behavior == VLMConfigBehavior.TEXT_EMBEDDINGS:
+            return {"inputs_embeds": {0: "batch_size", 1: "sequence_length"}}
+        if self._behavior == VLMConfigBehavior.LANGUAGE:
+            return get_vlm_internal_text_generation_config(
+                "hunyuan_vl_text", self._orig_config.text_config, self.int_dtype, self.float_dtype
+            ).outputs
+        raise Exception("Unknown HunYuanVL behavior type.")
 
 
 class Qwen3OmniMoeConfigBehavior(str, enum.Enum):

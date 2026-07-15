@@ -3935,6 +3935,150 @@ class Qwen3VLLanguageModelPatcher(OVDecoderModelPatcher):
         language_model._deepstack_process = language_model.__orig_deepstack_process
 
 
+class HunYuanVLLanguageModelPatcher(OVDecoderModelPatcher):
+    # Wrap the HunYuanVL conditional-generation model so the OpenVINO language graph consumes
+    # precomputed `inputs_embeds` + 4-axis xDRoPE `position_ids`, runs the dense text decoder
+    # statefully and applies the tied lm_head. Vision features and multimodal RoPE indices are
+    # computed on the runtime (Python) side, mirroring the Qwen-VL language patcher pattern.
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: Union["PreTrainedModel"],
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        def lm_forward(
+            self,
+            attention_mask,
+            position_ids,
+            past_key_values,
+            inputs_embeds,
+            use_cache=True,
+        ):
+            if is_transformers_version("<", "5"):
+                pkv = DynamicCache.from_legacy_cache(past_key_values)
+            else:
+                pkv = DynamicCache(past_key_values)
+            outputs = self.model.language_model(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=use_cache,
+                past_key_values=pkv,
+            )
+            logits = self.lm_head(outputs[0])
+            return ModelOutput(
+                logits=logits, past_key_values=postprocess_past_key_values(outputs.past_key_values)
+            )
+
+        model.__orig_forward = model.forward
+        model.forward = types.MethodType(lm_forward, model)
+
+        # Replace the DynamicNTKAlpha rotary forward (decorated with `@dynamic_rope_update`, whose
+        # data-dependent sequence-length branch breaks static tracing) with the plain static
+        # computation. `inv_freq` is fixed at init from the NTK alpha, so this is exact for the
+        # supported sequence lengths.
+        rotary_emb = model.model.language_model.rotary_emb
+
+        def rotary_forward(self, x, position_ids):
+            inv_freq_expanded = (
+                self.inv_freq[None, None, :, None]
+                .float()
+                .expand(len(self.mrope_section), position_ids.shape[1], -1, 1)
+            )
+            position_ids_expanded = position_ids[:, :, None, :].float()
+            freqs = (inv_freq_expanded @ position_ids_expanded).transpose(2, 3)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            cos = emb.cos() * self.attention_scaling
+            sin = emb.sin() * self.attention_scaling
+            return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+
+        rotary_emb.__orig_forward = rotary_emb.forward
+        rotary_emb.forward = types.MethodType(rotary_forward, rotary_emb)
+
+        super().__init__(config, model, model_kwargs)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        self._model.forward = self._model.__orig_forward
+        rotary_emb = self._model.model.language_model.rotary_emb
+        rotary_emb.forward = rotary_emb.__orig_forward
+
+
+def hunyuanvl_vision_forward(self, pixel_values, grid_hw):
+    # HunYuanVL vision tower uses SigLIP-style absolute (interpolated) position embeddings and
+    # variable-length attention driven by `cu_seqlens`. For a single image the whole patch sequence
+    # is one attention block, so the varlen split loop is replaced with plain full attention, and the
+    # per-image Python loops in patch-embed / merger are unrolled to a single image. `grid_hw` is a
+    # placeholder tensor whose spatial dims carry (height, width) so interpolate / merger reshape stay
+    # dynamic (driven by `.shape`) during tracing.
+    hidden_states = self.embeddings(pixel_values, grid_hw)
+    for layer in self.layers:
+        hidden_states = layer(hidden_states, attention_mask=None)
+    image_features = self.patch_merger(hidden_states, size=(grid_hw.shape[-2], grid_hw.shape[-1]))
+    return image_features
+
+
+def _hunyuanvl_patch_embed_forward(self, pixel_values, grid_hw):
+    num_patches, _ = pixel_values.shape
+    pixel_values = pixel_values.reshape(num_patches, self.config.num_channels, self.patch_size, self.patch_size)
+    target_dtype = self.patch_embedding.weight.dtype
+    patch_embeds = self.patch_embedding(pixel_values.to(dtype=target_dtype))
+    embeddings = patch_embeds.flatten(-2).squeeze(-1)
+    position_embedding = self.interpolate_pos_encoding(embeddings, grid_hw.shape[-2], grid_hw.shape[-1]).squeeze(0)
+    return (embeddings + position_embedding).unsqueeze(0)
+
+
+def _hunyuanvl_vision_attn_forward(self, hidden_states, attention_mask=None, **kwargs):
+    query = self.q_proj(hidden_states)
+    key = self.k_proj(hidden_states)
+    value = self.v_proj(hidden_states)
+    batch_size, seq_len, _ = query.shape
+    query_states = query.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+    key_states = key.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+    value_states = value.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+    attn_output = torch.nn.functional.scaled_dot_product_attention(
+        query_states, key_states, value_states, attn_mask=None, dropout_p=0.0, is_causal=False
+    )
+    attn_output = attn_output.transpose(1, 2).reshape(batch_size, seq_len, -1).contiguous()
+    attn_output = self.o_proj(attn_output)
+    return attn_output, None
+
+
+def patch_hunyuanvl_vision_submodules(model):
+    model.embeddings.__orig_forward = model.embeddings.forward
+    model.embeddings.forward = types.MethodType(_hunyuanvl_patch_embed_forward, model.embeddings)
+    for layer in model.layers:
+        layer.self_attn.__orig_forward = layer.self_attn.forward
+        layer.self_attn.forward = types.MethodType(_hunyuanvl_vision_attn_forward, layer.self_attn)
+
+
+def unpatch_hunyuanvl_vision_submodules(model):
+    model.embeddings.forward = model.embeddings.__orig_forward
+    for layer in model.layers:
+        layer.self_attn.forward = layer.self_attn.__orig_forward
+
+
+class HunYuanVLVisionEmbeddingsPatcher(ModelPatcher):
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Dict[str, Any] = None,
+    ):
+        model.__orig_forward = model.forward
+        model.forward = types.MethodType(hunyuanvl_vision_forward, model)
+        super().__init__(config, model, model_kwargs)
+
+    def __enter__(self):
+        patch_hunyuanvl_vision_submodules(self._model)
+        super().__enter__()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        self._model.forward = self._model.__orig_forward
+        unpatch_hunyuanvl_vision_submodules(self._model)
+
+
 def patch_qwen2vl_vision_blocks(model, force_new_behaviour=False):
     # Modified from https://github.com/huggingface/transformers/blob/v4.49.0/src/transformers/models/qwen2_vl/modeling_qwen2_vl.py#L391
     # added attention_mask input instead of internal calculation (unsupported by tracing due to cycle with dynamic len)

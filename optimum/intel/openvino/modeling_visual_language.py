@@ -7563,6 +7563,16 @@ class _OVHunYuanVLForCausalLM(OVModelForVisualCausalLM):
         self.rope_deltas = None
         return super().generate(*args, **kwargs)
 
+    def get_experts_implementation(self) -> Dict[str, Optional[str]]:
+        # HunYuanVL is a MoE model, so transformers>=5.13 `_optimize_model_for_decode` (called from
+        # `_sample`) snapshots/switches the experts implementation via
+        # `get_experts_implementation()` / `set_experts_implementation()`. Those live on
+        # `PreTrainedModel`, which this OpenVINO wrapper does not inherit from. The expert
+        # computation is already baked into the compiled OpenVINO language-model graph, so the
+        # grouped_mm/batched_mm decode switch does not apply here: return an empty map so the
+        # optimization context manager is a no-op.
+        return {}
+
     @staticmethod
     def preprocess_inputs(
         text: str,

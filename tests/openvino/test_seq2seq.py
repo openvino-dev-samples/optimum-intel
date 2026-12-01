@@ -544,6 +544,52 @@ class Qwen3ASRTest(unittest.TestCase):
         del ov_model
         gc.collect()
 
+    @parameterized.expand(SUPPORTED_ARCHITECTURES)
+    @pytest.mark.skipif(
+        is_transformers_version("<", "5.0"),
+        reason="HuggingFace-native Qwen3-ASR requires transformers>=5.0.",
+    )
+    def test_compare_to_transformers_with_context(self, model_arch):
+        from transformers import Qwen3ASRForConditionalGeneration
+
+        model_id = MODEL_NAMES[model_arch]
+        set_seed(SEED)
+
+        processor = AutoProcessor.from_pretrained(model_id)
+        audio_data, sample_rate = self._generate_audio_data()
+        # Context (hotwords) is passed as the system message, as `apply_transcription_request(prompt=...)` does
+        context = "Vocabulary: OpenVINO, Qwen."
+        text_prompt = processor.apply_chat_template(
+            [
+                {"role": "system", "content": context},
+                {"role": "user", "content": [{"type": "audio", "audio": ""}]},
+            ],
+            add_generation_prompt=True,
+            tokenize=False,
+        )
+        self.assertIn(context, text_prompt)
+        inputs = processor(text=text_prompt, audio=audio_data, sampling_rate=sample_rate, return_tensors="pt")
+
+        transformers_model = Qwen3ASRForConditionalGeneration.from_pretrained(model_id, dtype=torch.float32)
+        transformers_model.eval()
+        gen_kwargs = {"max_new_tokens": 10}
+        with torch.no_grad():
+            pt_generated_ids = transformers_model.generate(**inputs, **gen_kwargs)
+
+        ov_model = OVModelForSpeechSeq2Seq.from_pretrained(
+            model_id, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+        )
+        ov_generated_ids = ov_model.generate(**inputs, **gen_kwargs)
+
+        self.assertTrue(
+            torch.equal(pt_generated_ids, ov_generated_ids),
+            f"Token mismatch:\n  PyTorch:  {pt_generated_ids[0].tolist()}\n  OpenVINO: {ov_generated_ids[0].tolist()}",
+        )
+
+        del transformers_model
+        del ov_model
+        gc.collect()
+
 
 class Qwen3ASRForcedAlignerTest(unittest.TestCase):
     """

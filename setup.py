@@ -30,7 +30,7 @@ INSTALL_REQUIRE = [
     "torch>=2.1",
     "safetensors",
     "optimum~=2.2.0",
-    "transformers>=4.45,<5.14",
+    "transformers>=4.45,<5.16",
     "setuptools",
     "huggingface-hub>=0.23.2,<2.0",
     "nncf>=2.19.0",
